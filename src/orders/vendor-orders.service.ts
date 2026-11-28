@@ -15,10 +15,12 @@ function istStartOfToday(): Date {
   return new Date(startLocal - IST_OFFSET_MS);
 }
 
-const NEXT_STATUS: Partial<Record<OrderStatus, OrderStatus>> = {
-  [OrderStatus.ACCEPTED]: OrderStatus.ON_THE_WAY,
-  [OrderStatus.ON_THE_WAY]: OrderStatus.ARRIVED,
-  [OrderStatus.ARRIVED]: OrderStatus.DELIVERED,
+// Accepting an order already means "on my way": the vendor needs only two taps (arrived, delivered).
+// Jumping straight to DELIVERED is allowed too, in case the vendor forgets to tap "arrived".
+const ALLOWED_NEXT: Partial<Record<OrderStatus, OrderStatus[]>> = {
+  [OrderStatus.ACCEPTED]: [OrderStatus.ARRIVED, OrderStatus.DELIVERED, OrderStatus.ON_THE_WAY],
+  [OrderStatus.ON_THE_WAY]: [OrderStatus.ARRIVED, OrderStatus.DELIVERED],
+  [OrderStatus.ARRIVED]: [OrderStatus.DELIVERED],
 };
 
 const vendorOrderInclude = {
@@ -35,7 +37,7 @@ type VendorOrderRow = Prisma.OrderGetPayload<{ include: typeof vendorOrderInclud
 
 @Injectable()
 export class VendorOrdersService {
-  constructor(private readonly prisma: PrismaService, private readonly dispatch: DispatchService) {}
+  constructor(private readonly prisma: PrismaService, private readonly dispatch: DispatchService) { }
 
   /** Preview only: no exact address and no phone number until the vendor accepts. */
   async currentOffer(vendorId: string) {
@@ -153,7 +155,7 @@ export class VendorOrdersService {
       await advisoryLock(tx, id);
       const order = await tx.order.findFirst({ where: { id, vendorId } });
       if (!order) throw new NotFoundException();
-      if (NEXT_STATUS[order.status] !== next) {
+      if (!(ALLOWED_NEXT[order.status] ?? []).includes(next)) {
         throw new ConflictException(`Cannot change status from ${order.status} to ${next}`);
       }
       const res = await tx.order.updateMany({ where: { id, vendorId, status: order.status }, data: { status: next } });
