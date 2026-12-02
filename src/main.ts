@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import { NextFunction, Request, Response } from 'express';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
 
@@ -15,6 +16,18 @@ async function bootstrap() {
 
   app.use(helmet());
   app.set('trust proxy', 1); // Render is behind a proxy; needed for correct rate-limit IPs
+
+  // One log line for every failed request (4xx/5xx) so problems show up in the Render logs.
+  // Only method, path and status: never bodies, tokens or query strings.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const started = Date.now();
+    res.on('finish', () => {
+      if (res.statusCode >= 400) {
+        Logger.warn(`${req.method} ${req.originalUrl.split('?')[0]} -> ${res.statusCode} (${Date.now() - started} ms)`, 'HTTP');
+      }
+    });
+    next();
+  });
 
   const origins = (process.env.CORS_ORIGINS ?? '')
     .split(',')

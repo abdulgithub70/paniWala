@@ -5,7 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 export interface PushMessage {
   title: string;
   body: string;
-  /** Android notification channel created in the app: "offers" (loud, heads-up) or "orders". */
+  /** "offers" = loud new-order alert for vendors, "orders" = normal updates. */
   channel: 'offers' | 'orders';
   data?: Record<string, string>;
   /** Drop the message if it cannot be delivered within this time (an expired offer is useless). */
@@ -16,6 +16,9 @@ const DEAD_TOKEN_CODES = new Set([
   'messaging/registration-token-not-registered',
   'messaging/invalid-registration-token',
 ]);
+
+// The app creates these channels in MainApplication.kt. "offers_v2" has the custom ringing sound.
+const CHANNEL_ID: Record<PushMessage['channel'], string> = { offers: 'offers_v2', orders: 'orders' };
 
 @Injectable()
 export class NotificationsService {
@@ -48,7 +51,10 @@ export class NotificationsService {
         android: {
           priority: 'high', // wakes a sleeping phone, needed for new-order offers
           ttl: (msg.ttlSec ?? 3600) * 1000,
-          notification: { channelId: msg.channel, sound: 'default' },
+          notification: {
+            channelId: CHANNEL_ID[msg.channel],
+            sound: msg.channel === 'offers' ? 'new_order' : 'default', // 'sound' only matters on Android 7 and older
+          },
         },
       });
 

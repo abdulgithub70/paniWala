@@ -2,6 +2,7 @@ import { ConflictException, Injectable, NotFoundException } from '@nestjs/common
 import { OfferStatus, OrderStatus, Prisma } from '@prisma/client';
 import { DEFAULT_PRICE_PAISE } from '../common/constants';
 import { etaMinutesRange, haversineM } from '../common/geo.util';
+import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { calculatePrice } from '../pricing/pricing';
 import { ACTIVE_ORDER_STATUSES, DispatchService } from './dispatch.service';
@@ -27,10 +28,15 @@ const customerInclude = {
 type CustomerOrderRow = Prisma.OrderGetPayload<{ include: typeof customerInclude }>;
 
 const LIVE_WITH_VENDOR: OrderStatus[] = [OrderStatus.ACCEPTED, OrderStatus.ON_THE_WAY, OrderStatus.ARRIVED];
+const TX_OPTIONS = { maxWait: 10_000, timeout: 15_000 };
 
 @Injectable()
 export class OrdersService {
-  constructor(private readonly prisma: PrismaService, private readonly dispatch: DispatchService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly dispatch: DispatchService,
+    private readonly notifications: NotificationsService,
+  ) {}
 
   private async ownAddress(customerId: string, addressId: string) {
     const address = await this.prisma.address.findFirst({ where: { id: addressId, customerId, deletedAt: null } });
@@ -77,7 +83,7 @@ export class OrdersService {
         },
         select: { id: true },
       });
-    });
+    }, TX_OPTIONS);
 
     await this.dispatch.dispatch(order.id); // first offer goes out immediately
     return this.getOne(customerId, order.id);
@@ -109,7 +115,7 @@ export class OrdersService {
   }
 
   async cancel(customerId: string, id: string, reason?: string) {
-    await this.prisma.$transaction(async (tx) => {
+    const { assignedVendorId, offerVendorIds } = await this.prisma.$transaction(async (tx) => {
       await advisoryLock(tx, id);
       const order = await tx.order.findFirst({ where: { id, customerId } });
       if (!order) throw new NotFoundException();
@@ -118,6 +124,11 @@ export class OrdersService {
       if (!cancellable.includes(order.status)) {
         throw new ConflictException('This order can no longer be cancelled');
       }
+
+      const pending = await tx.orderOffer.findMany({
+        where: { orderId: id, status: OfferStatus.PENDING },
+        select: { vendorId: true },
+      });
 
       await tx.order.update({
         where: { id },
@@ -128,7 +139,26 @@ export class OrdersService {
         data: { status: OfferStatus.CANCELLED, respondedAt: new Date() },
       });
       await tx.orderEvent.create({ data: { orderId: id, status: OrderStatus.CANCELLED, actorId: customerId } });
-    });
+      return { assignedVendorId: order.vendorId, offerVendorIds: pending.map((p) => p.vendorId) };
+    }, TX_OPTIONS);
+
+    // After commit: tell the vendor who was deciding, or the one who already accepted.
+    for (const vendorId of offerVendorIds) {
+      void this.notifications.notifyUser(vendorId, {
+        title: 'ऑर्डर रद्द हुआ / Request cancelled',
+        body: 'ग्राहक ने ऑर्डर रद्द कर दिया। / The customer cancelled this order request.',
+        channel: 'orders',
+        data: { type: 'OFFER_CANCELLED', orderId: id },
+      });
+    }
+    if (assignedVendorId) {
+      void this.notifications.notifyUser(assignedVendorId, {
+        title: 'ग्राहक ने ऑर्डर रद्द किया / Customer cancelled the order',
+        body: 'अब आपको डिलीवर करने की ज़रूरत नहीं। / You do not need to deliver this order.',
+        channel: 'orders',
+        data: { type: 'ORDER_CANCELLED', orderId: id },
+      });
+    }
     return this.getOne(customerId, id);
   }
 

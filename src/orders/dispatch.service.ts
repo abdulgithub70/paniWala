@@ -132,7 +132,7 @@ export class DispatchService {
           vendorId: best.userId,
           offerId: offer.id,
           orderId,
-          body: `${order.quantity} कैन (${cans}) · ${distanceText(best.distanceM)} दूर · ${rupees(amount)} नकद`,
+          body: `${cans} · ${distanceText(best.distanceM)} away · ${rupees(amount)} cash`,
         };
       },
       { maxWait: 10_000, timeout: 15_000 },
@@ -141,7 +141,7 @@ export class DispatchService {
     if (!result) return;
     if (result.kind === 'offer') {
       void this.notifications.notifyUser(result.vendorId, {
-        title: 'नया ऑर्डर! New water order!',
+        title: 'New water order!',
         body: result.body,
         channel: 'offers',
         ttlSec: OFFER_TIMEOUT_SEC,

@@ -3,6 +3,7 @@ import {
 } from '@nestjs/common';
 import { OfferStatus, OrderStatus, Prisma } from '@prisma/client';
 import { haversineM } from '../common/geo.util';
+import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { calculatePrice } from '../pricing/pricing';
 import { DispatchService, VENDOR_BUSY_STATUSES } from './dispatch.service';
@@ -23,6 +24,14 @@ const ALLOWED_NEXT: Partial<Record<OrderStatus, OrderStatus[]>> = {
   [OrderStatus.ARRIVED]: [OrderStatus.DELIVERED],
 };
 
+const STATUS_PUSH: Partial<Record<OrderStatus, [string, string]>> = {
+  [OrderStatus.ON_THE_WAY]: ['Vendor is on the way', 'Your water is on its way.'],
+  [OrderStatus.ARRIVED]: ['Vendor has arrived', 'Please collect your water.'],
+  [OrderStatus.DELIVERED]: ['Order delivered', 'Thank you! Please pay cash to the vendor.'],
+};
+
+const TX_OPTIONS = { maxWait: 10_000, timeout: 15_000 };
+
 const vendorOrderInclude = {
   address: {
     select: {
@@ -37,7 +46,25 @@ type VendorOrderRow = Prisma.OrderGetPayload<{ include: typeof vendorOrderInclud
 
 @Injectable()
 export class VendorOrdersService {
-  constructor(private readonly prisma: PrismaService, private readonly dispatch: DispatchService) { }
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly dispatch: DispatchService,
+    private readonly notifications: NotificationsService,
+  ) {}
+
+  /** Push to the order's customer after the change is committed. Never throws. */
+  private notifyCustomer(orderId: string, title: string, body: string) {
+    void this.prisma.order
+      .findUnique({ where: { id: orderId }, select: { customerId: true } })
+      .then((o) =>
+        o
+          ? this.notifications.notifyUser(o.customerId, {
+              title, body, channel: 'orders', data: { type: 'ORDER_UPDATE', orderId },
+            })
+          : undefined,
+      )
+      .catch(() => undefined);
+  }
 
   /** Preview only: no exact address and no phone number until the vendor accepts. */
   async currentOffer(vendorId: string) {
@@ -75,51 +102,51 @@ export class VendorOrdersService {
   }
 
   async accept(vendorId: string, offerId: string) {
-    const orderId = await this.prisma.$transaction(
-      async (tx) => {
-        const offer = await tx.orderOffer.findUnique({ where: { id: offerId } });
-        if (!offer || offer.vendorId !== vendorId) throw new NotFoundException();
+    const orderId = await this.prisma.$transaction(async (tx) => {
+      const offer = await tx.orderOffer.findUnique({ where: { id: offerId } });
+      if (!offer || offer.vendorId !== vendorId) throw new NotFoundException();
 
-        await advisoryLock(tx, offer.orderId);
+      await advisoryLock(tx, offer.orderId);
 
-        const profile = await tx.vendorProfile.findUnique({ where: { userId: vendorId } });
-        if (!profile || profile.status !== 'APPROVED' || !profile.isOnline) {
-          throw new ForbiddenException('You must be online to accept orders');
-        }
-        const busy = await tx.order.count({ where: { vendorId, status: { in: VENDOR_BUSY_STATUSES } } });
-        if (busy > 0) throw new ConflictException('Finish your current order first');
+      const profile = await tx.vendorProfile.findUnique({ where: { userId: vendorId } });
+      if (!profile || profile.status !== 'APPROVED' || !profile.isOnline) {
+        throw new ForbiddenException('You must be online to accept orders');
+      }
+      const busy = await tx.order.count({ where: { vendorId, status: { in: VENDOR_BUSY_STATUSES } } });
+      if (busy > 0) throw new ConflictException('Finish your current order first');
 
-        const now = new Date();
-        const claimed = await tx.orderOffer.updateMany({
-          where: { id: offerId, vendorId, status: OfferStatus.PENDING, expiresAt: { gt: now } },
-          data: { status: OfferStatus.ACCEPTED, respondedAt: now },
-        });
-        if (claimed.count !== 1) throw new ConflictException('This request is no longer available');
+      const now = new Date();
+      const claimed = await tx.orderOffer.updateMany({
+        where: { id: offerId, vendorId, status: OfferStatus.PENDING, expiresAt: { gt: now } },
+        data: { status: OfferStatus.ACCEPTED, respondedAt: now },
+      });
+      if (claimed.count !== 1) throw new ConflictException('This request is no longer available');
 
-        const order = await tx.order.findUnique({ where: { id: offer.orderId } });
-        if (!order) throw new NotFoundException();
+      const order = await tx.order.findUnique({ where: { id: offer.orderId } });
+      if (!order) throw new NotFoundException();
 
-        // The final price is locked now, from the accepting vendor's own price.
-        const price = calculatePrice({
-          unitPricePaise: profile.pricePerCanPaise, quantity: order.quantity, floor: order.floor,
-        });
-        const taken = await tx.order.updateMany({
-          where: { id: order.id, status: OrderStatus.SEARCHING, vendorId: null },
-          data: {
-            vendorId,
-            status: OrderStatus.ACCEPTED,
-            pricePerCanPaise: price.unitPricePaise,
-            totalPaise: price.totalPaise,
-          },
-        });
-        // Throwing rolls back the offer update above as well.
-        if (taken.count !== 1) throw new ConflictException('This request is no longer available');
+      // The final price is locked now, from the accepting vendor's own price.
+      const price = calculatePrice({
+        unitPricePaise: profile.pricePerCanPaise, quantity: order.quantity, floor: order.floor,
+      });
+      const taken = await tx.order.updateMany({
+        where: { id: order.id, status: OrderStatus.SEARCHING, vendorId: null },
+        data: {
+          vendorId,
+          status: OrderStatus.ACCEPTED,
+          pricePerCanPaise: price.unitPricePaise,
+          totalPaise: price.totalPaise,
+        },
+      });
+      // Throwing rolls back the offer update above as well.
+      if (taken.count !== 1) throw new ConflictException('This request is no longer available');
 
-        await tx.orderEvent.create({ data: { orderId: order.id, status: OrderStatus.ACCEPTED, actorId: vendorId } });
-        return order.id;
-      },
-      { maxWait: 10_000, timeout: 15_000 },
-    );
+      await tx.orderEvent.create({ data: { orderId: order.id, status: OrderStatus.ACCEPTED, actorId: vendorId } });
+      return order.id;
+    }, TX_OPTIONS);
+
+    const vendorUser = await this.prisma.user.findUnique({ where: { id: vendorId }, select: { name: true } });
+    this.notifyCustomer(orderId, 'Vendor accepted your order', `${vendorUser?.name ?? 'Your vendor'} will bring your water.`);
     return this.getOrder(vendorId, orderId);
   }
 
@@ -161,7 +188,10 @@ export class VendorOrdersService {
       const res = await tx.order.updateMany({ where: { id, vendorId, status: order.status }, data: { status: next } });
       if (res.count !== 1) throw new ConflictException('Order changed, please refresh');
       await tx.orderEvent.create({ data: { orderId: id, status: next, actorId: vendorId } });
-    });
+    }, TX_OPTIONS);
+
+    const push = STATUS_PUSH[next];
+    if (push) this.notifyCustomer(id, push[0], push[1]);
     return this.getOrder(vendorId, id);
   }
 
@@ -178,7 +208,9 @@ export class VendorOrdersService {
         data: { status: OrderStatus.CANCELLED, cancelledBy: 'VENDOR', cancelReason: reason || null },
       });
       await tx.orderEvent.create({ data: { orderId: id, status: OrderStatus.CANCELLED, actorId: vendorId } });
-    });
+    }, TX_OPTIONS);
+
+    this.notifyCustomer(id, 'Vendor cancelled your order', 'Please place your order again.');
     return this.getOrder(vendorId, id);
   }
 

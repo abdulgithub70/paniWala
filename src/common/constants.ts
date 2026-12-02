@@ -10,7 +10,11 @@ export const MAX_SAVED_ADDRESSES = 10;
 export const DEFAULT_PRICE_PAISE = 2000; // used only for the customer's estimate, Rs 20 per can
 export const MAX_CANS_PER_ORDER = 20;
 export const OFFER_TIMEOUT_SEC = 45; // how long one vendor has to accept
-export const MAX_OFFER_ATTEMPTS = 5; // no longer used by dispatch, safe to keep
+export const MAX_OFFER_ATTEMPTS = 5; // no longer used by dispatch, kept so old imports still compile
 export const SEARCH_TIMEOUT_SEC = 900; // an order keeps searching for up to 15 minutes
 export const REOFFER_COOLDOWN_SEC = 120; // a vendor who did not answer can be asked again after this
 export const CART_SPEED_KMH = 3.5; // a vendor pushing a thela through narrow lanes
+
+// ---- finishing orders when the vendor forgets the last buttons ----
+export const AUTO_COMPLETE_ARRIVED_SEC = 600; // tapped "arrived" but never "delivered": completed after 10 minutes
+export const AUTO_COMPLETE_ACTIVE_SEC = 1800; // tapped nothing after accepting: completed after 30 minutes
