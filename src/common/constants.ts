@@ -18,3 +18,9 @@ export const CART_SPEED_KMH = 3.5; // a vendor pushing a thela through narrow la
 // ---- finishing orders when the vendor forgets the last buttons ----
 export const AUTO_COMPLETE_ARRIVED_SEC = 600; // tapped "arrived" but never "delivered": completed after 10 minutes
 export const AUTO_COMPLETE_ACTIVE_SEC = 1800; // tapped nothing after accepting: completed after 30 minutes
+
+// ---- manual OTP (admin sends it by WhatsApp or SMS) ----
+export const OTP_TTL_SEC = 600; // a code works for 10 minutes
+export const OTP_MAX_ATTEMPTS = 5; // wrong guesses before the code is thrown away
+export const OTP_RESEND_ALERT_SEC = 60; // asking again after this long rings the admin again (same code)
+export const OTP_MAX_PER_HOUR = 5; // new codes per phone number per hour

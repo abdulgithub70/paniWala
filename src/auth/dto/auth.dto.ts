@@ -1,5 +1,8 @@
-import { Role } from '@prisma/client';
-import { IsEnum, IsNotEmpty, IsOptional, IsString, Length } from 'class-validator';
+import { IsIn, IsNotEmpty, IsOptional, IsString, Length } from 'class-validator';
+
+// Only these two roles can be chosen at registration. ADMIN accounts are created by hand with the create-admin script.
+const SELF_SERVICE_ROLES = ['CUSTOMER', 'VENDOR'] as const;
+type SelfServiceRole = (typeof SELF_SERVICE_ROLES)[number];
 
 export class FirebaseAuthDto {
   @IsString() @IsNotEmpty()
@@ -9,8 +12,8 @@ export class FirebaseAuthDto {
   @IsOptional() @IsString() @Length(2, 60)
   name?: string;
 
-  @IsOptional() @IsEnum(Role)
-  role?: Role;
+  @IsOptional() @IsIn(SELF_SERVICE_ROLES)
+  role?: SelfServiceRole;
 }
 
 export class DevAuthDto {
@@ -23,8 +26,28 @@ export class DevAuthDto {
   @IsOptional() @IsString() @Length(2, 60)
   name?: string;
 
-  @IsOptional() @IsEnum(Role)
-  role?: Role;
+  @IsOptional() @IsIn(SELF_SERVICE_ROLES)
+  role?: SelfServiceRole;
+}
+
+export class OtpRequestDto {
+  @IsString() @IsNotEmpty() @Length(10, 16)
+  mobileNumber: string;
+}
+
+export class OtpVerifyDto {
+  @IsString() @IsNotEmpty() @Length(10, 16)
+  mobileNumber: string;
+
+  /** 6-digit OTP for users, the secret admin code for an admin. */
+  @IsString() @Length(4, 64)
+  otp: string;
+
+  @IsOptional() @IsString() @Length(2, 60)
+  name?: string;
+
+  @IsOptional() @IsIn(SELF_SERVICE_ROLES)
+  role?: SelfServiceRole;
 }
 
 export class RefreshDto {

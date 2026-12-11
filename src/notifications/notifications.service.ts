@@ -26,6 +26,16 @@ export class NotificationsService {
 
   constructor(private readonly prisma: PrismaService, private readonly firebase: FirebaseService) {}
 
+  /** Push to every admin (new registrations and OTP requests). Never throws. */
+  async notifyAdmins(msg: PushMessage): Promise<void> {
+    try {
+      const admins = await this.prisma.user.findMany({ where: { role: 'ADMIN' }, select: { id: true } });
+      await Promise.all(admins.map((a) => this.notifyUser(a.id, msg)));
+    } catch (e) {
+      this.logger.error('push to admins failed', e instanceof Error ? e.message : String(e));
+    }
+  }
+
   /**
    * Sends a push to every device of a user. Never throws: a failed notification must never break an order.
    * Returns counts so the test endpoint can show what happened.

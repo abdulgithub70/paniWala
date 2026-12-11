@@ -1,43 +1,119 @@
 import {
-  BadRequestException, ConflictException, Injectable, Logger, NotFoundException, UnauthorizedException,
+  BadRequestException, ConflictException, ForbiddenException, HttpException, HttpStatus, Injectable, Logger,
+  NotFoundException, UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Prisma, Role } from '@prisma/client';
 import { createHash, randomBytes, timingSafeEqual } from 'crypto';
+import { OTP_TTL_SEC, OTP_RESEND_ALERT_SEC } from '../common/constants';
 import { normalizeIndianMobile } from '../common/phone.util';
+import { NotificationsService } from '../notifications/notifications.service';
+import { OtpService } from '../otp/otp.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { FirebaseService } from './firebase.service';
 
-// TODO: move to the Setting table when pricing is built (Step 6).
+// TODO: move to the Setting table when pricing is configurable.
 const DEFAULT_PRICE_PER_CAN_PAISE = 2000;
 
 const sha256 = (v: string) => createHash('sha256').update(v).digest('hex');
+const safeEqual = (a: string, b: string) => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
 
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+  // Wrong admin codes per phone number (kept in memory: fine for a single server).
+  private readonly adminFails = new Map<string, { count: number; lockedUntil: number }>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
     private readonly firebase: FirebaseService,
+    private readonly otp: OtpService,
+    private readonly notifications: NotificationsService,
   ) {
-    const policy = this.otpPolicy();
-    if (policy && this.config.get('NODE_ENV') === 'production') {
+    if (this.otpPolicy() && this.config.get('NODE_ENV') === 'production') {
       this.logger.warn(
         'STATIC OTP LOGIN IS ACTIVE IN PRODUCTION. Anyone who knows the code can log in as any allowed number. ' +
-          'Turn off STATIC_OTP_ENABLED before real users join.',
+          'Remove STATIC_OTP_ENABLED now that the admin OTP flow is available.',
       );
     }
   }
 
-  private readonly logger = new Logger(AuthService.name);
+  // ---------- manual OTP (admin relays the code) ----------
 
   /**
-   * Which OTP login (if any) is allowed right now.
+   * Asks for an OTP. Every number gets the same answer, so the response never reveals whether the
+   * number is registered or is the admin. An admin does not get a code: the admin uses ADMIN_LOGIN_CODE.
+   */
+  async requestOtp(mobileNumber: string) {
+    const mobile = normalizeIndianMobile(mobileNumber);
+    if (!mobile) throw new BadRequestException('Invalid mobile number');
+
+    const user = await this.prisma.user.findUnique({ where: { mobileNumber: mobile }, select: { role: true } });
+    if (user?.role !== Role.ADMIN) await this.otp.request(mobile);
+
+    return { ok: true, expiresInSec: OTP_TTL_SEC, resendAfterSec: OTP_RESEND_ALERT_SEC };
+  }
+
+  async verifyOtpLogin(mobileNumber: string, otp: string, name?: string, role?: Role) {
+    const mobile = normalizeIndianMobile(mobileNumber);
+    if (!mobile) throw new BadRequestException('Invalid mobile number');
+
+    const user = await this.prisma.user.findUnique({ where: { mobileNumber: mobile }, select: { role: true } });
+    if (user?.role === Role.ADMIN) {
+      this.checkAdminCode(mobile, otp);
+      return this.loginOrRegister(mobile);
+    }
+
+    const requestId = await this.otp.check(mobile, otp);
+    if (!requestId) throw new UnauthorizedException('Invalid or expired OTP');
+
+    // A new user still has to send a name and a role: that attempt throws REGISTRATION_REQUIRED and the OTP stays valid.
+    const session = await this.loginOrRegister(mobile, name, role);
+    await this.otp.consume(requestId);
+    return session;
+  }
+
+  private checkAdminCode(mobile: string, code: string) {
+    const now = Date.now();
+    let state = this.adminFails.get(mobile);
+    if (state && state.lockedUntil && state.lockedUntil <= now) {
+      this.adminFails.delete(mobile);
+      state = undefined;
+    }
+    if (state && state.lockedUntil > now) {
+      throw new HttpException('Too many wrong codes. Try again in a few minutes.', HttpStatus.TOO_MANY_REQUESTS);
+    }
+
+    const expected = this.config.get<string>('ADMIN_LOGIN_CODE');
+    if (!expected || !safeEqual(expected, code)) {
+      const count = (state?.count ?? 0) + 1;
+      this.adminFails.set(mobile, { count, lockedUntil: count >= 5 ? now + 15 * 60_000 : 0 });
+      throw new UnauthorizedException('Invalid or expired OTP');
+    }
+    this.adminFails.delete(mobile);
+  }
+
+  // ---------- older login paths (Firebase, and the temporary fixed OTP) ----------
+
+  async loginWithFirebase(idToken: string, name?: string, role?: Role) {
+    const phone = await this.firebase.verifyPhone(idToken);
+    const mobile = normalizeIndianMobile(phone);
+    if (!mobile) throw new BadRequestException('Only Indian mobile numbers are supported');
+    return this.loginOrRegister(mobile, name, role);
+  }
+
+  /**
+   * Which fixed-OTP login (if any) is allowed right now.
    * - Local dev: DEV_OTP_ENABLED (never honoured in production).
-   * - Temporary fixed OTP, also in production: STATIC_OTP_ENABLED + STATIC_OTP_CODE,
-   *   optionally limited to STATIC_OTP_ALLOWED_NUMBERS.
+   * - Temporary, also in production: STATIC_OTP_ENABLED + STATIC_OTP_CODE (optionally limited to STATIC_OTP_ALLOWED_NUMBERS).
+   * The app no longer uses it; switch STATIC_OTP_ENABLED off.
    */
   private otpPolicy(): { code: string; allowed: Set<string> | null } | null {
     const isProd = this.config.get('NODE_ENV') === 'production';
@@ -58,23 +134,11 @@ export class AuthService {
     return null;
   }
 
-  // ---------- login paths ----------
-
-  async loginWithFirebase(idToken: string, name?: string, role?: Role) {
-    const phone = await this.firebase.verifyPhone(idToken);
-    const mobile = normalizeIndianMobile(phone);
-    if (!mobile) throw new BadRequestException('Only Indian mobile numbers are supported');
-    return this.loginOrRegister(mobile, name, role);
-  }
-
   async loginWithDevOtp(mobileNumber: string, otp: string, name?: string, role?: Role) {
     const policy = this.otpPolicy();
-    if (!policy) throw new NotFoundException(); // endpoint does not exist when no OTP mode is on
+    if (!policy) throw new NotFoundException(); // endpoint does not exist when no fixed-OTP mode is on
 
-    const given = Buffer.from(otp);
-    const expected = Buffer.from(policy.code);
-    const codeOk = given.length === expected.length && timingSafeEqual(given, expected);
-    if (!codeOk) throw new UnauthorizedException('Invalid OTP');
+    if (!safeEqual(policy.code, otp)) throw new UnauthorizedException('Invalid OTP');
 
     const mobile = normalizeIndianMobile(mobileNumber);
     if (!mobile) throw new BadRequestException('Invalid mobile number');
@@ -82,8 +146,14 @@ export class AuthService {
     // Same message as a wrong code, so the allowlist is not revealed.
     if (policy.allowed && !policy.allowed.has(mobile)) throw new UnauthorizedException('Invalid OTP');
 
+    // The fixed OTP must never open an admin account.
+    const existing = await this.prisma.user.findUnique({ where: { mobileNumber: mobile }, select: { role: true } });
+    if (existing?.role === Role.ADMIN) throw new UnauthorizedException('Invalid OTP');
+
     return this.loginOrRegister(mobile, name, role);
   }
+
+  // ---------- shared ----------
 
   private async loginOrRegister(mobileNumber: string, name?: string, role?: Role) {
     const existing = await this.prisma.user.findUnique({ where: { mobileNumber } });
@@ -95,6 +165,9 @@ export class AuthService {
       }
       return this.buildSession(existing);
     }
+
+    // Nobody can register as admin through the API, whatever the request says.
+    if (role === Role.ADMIN) throw new ForbiddenException('Invalid role');
 
     if (!name || !role) {
       throw new NotFoundException({ code: 'REGISTRATION_REQUIRED', message: 'Name and role are required to register' });
@@ -110,6 +183,14 @@ export class AuthService {
             ? { vendorProfile: { create: { pricePerCanPaise: DEFAULT_PRICE_PER_CAN_PAISE } } }
             : {}),
         },
+      });
+
+      // Ring the admin: a vendor needs approval, so that one uses the loud channel.
+      void this.notifications.notifyAdmins({
+        title: role === Role.VENDOR ? 'New vendor needs approval' : 'New customer registered',
+        body: `${user.name} · ${user.mobileNumber}`,
+        channel: role === Role.VENDOR ? 'offers' : 'orders',
+        data: { type: 'ADMIN_NEW_USER', userId: user.id },
       });
       return this.buildSession(user);
     } catch (e) {

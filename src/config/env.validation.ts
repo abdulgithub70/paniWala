@@ -26,5 +26,11 @@ export function validateEnv(config: Record<string, unknown>) {
       throw new Error('STATIC_OTP_CODE is too easy to guess for production, choose another 6 digits');
     }
   }
+
+  // The admin logs in with this secret code instead of an OTP (nobody could send an OTP to the admin).
+  const adminCode = config.ADMIN_LOGIN_CODE;
+  if (adminCode !== undefined && adminCode !== '' && !/^\d{8,12}$/.test(String(adminCode))) {
+    throw new Error('ADMIN_LOGIN_CODE must be 8 to 12 digits (the admin types it in the OTP box)');
+  }
   return config;
 }

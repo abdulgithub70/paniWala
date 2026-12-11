@@ -11,6 +11,7 @@ datasource db {
 enum Role {
   CUSTOMER
   VENDOR
+  ADMIN
 }
 
 enum VendorStatus {
@@ -75,9 +76,9 @@ model VendorProfile {
 }
 
 model Address {
-  id           String   @id @default(uuid())
+  id           String    @id @default(uuid())
   customerId   String
-  customer     User     @relation(fields: [customerId], references: [id])
+  customer     User      @relation(fields: [customerId], references: [id])
   houseNumber  String
   street       String
   locality     String
@@ -87,7 +88,7 @@ model Address {
   instructions String?
   latitude     Float
   longitude    Float
-  createdAt    DateTime @default(now())
+  createdAt    DateTime  @default(now())
   deletedAt    DateTime? // soft delete: orders keep referencing old addresses
   orders       Order[]
 
@@ -175,4 +176,20 @@ model RefreshToken {
 model Setting {
   key   String @id
   value Json
+}
+
+// Manual OTP relay: the code is kept in plain text on purpose, because the admin must read it to send it
+// by WhatsApp or SMS. It lives for 10 minutes and old rows are deleted every hour.
+model OtpRequest {
+  id           String    @id @default(uuid())
+  mobileNumber String
+  code         String
+  attempts     Int       @default(0)
+  createdAt    DateTime  @default(now())
+  expiresAt    DateTime
+  sentAt       DateTime? // the admin pressed "Done"
+  consumedAt   DateTime? // used for a login, or invalidated after too many wrong tries
+
+  @@index([mobileNumber, createdAt])
+  @@index([consumedAt, expiresAt])
 }
